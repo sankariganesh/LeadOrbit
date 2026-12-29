@@ -1,5 +1,6 @@
 import itertools
 import logging
+import re
 import uuid
 from base64 import urlsafe_b64decode
 from datetime import datetime, time, timedelta, timezone as dt_timezone
@@ -24,7 +25,12 @@ from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credent
 from campaigns.ai import _apply_merge_tags, personalize_email
 from campaigns.email_rendering import html_to_text, plain_text_to_html
 from campaigns.gmail_service import check_for_replies, send_gmail
-from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_email
+from campaigns.mailbox_service import (
+    BOUNCE_FROM_KEYWORDS,
+    BOUNCE_SUBJECT_KEYWORDS,
+    find_imap_bounce_candidates,
+    send_smtp_email,
+)
 from campaigns.tasks import (
     _detect_reply_for_campaign_lead,
     _execute_condition_event_step,
@@ -2402,6 +2408,55 @@ class CampaignWorkflowTests(APITestCase):
         mocked_find.assert_called_once_with(account)
         mocked_mark_read.assert_called_once_with(account, 'imap-bounce-1')
 
+    def _polled_accounts(self, provider, leads, **account_fields):
+        """Enroll one lead per dict in `leads` and return the account plus the ones polled over IMAP."""
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='poll-target@acme.test',
+            provider=provider,
+            **{'imap_host': 'imap.acme.test', 'imap_port': 993, **account_fields},
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization, name='Bounce selection', status='ACTIVE', connected_account=account,
+        )
+        for index, fields in enumerate(leads):
+            lead = Lead.objects.create(organization=self.organization, email=f'poll-lead-{index}@acme.test')
+            CampaignLead.objects.create(
+                organization=self.organization, campaign=campaign, lead=lead, **{'status': 'ACTIVE', **fields},
+            )
+        with (
+            self.settings(ENABLE_AUTO_BOUNCE_DETECTION=True),
+            patch('campaigns.tasks.find_imap_bounce_candidates', return_value=[]) as mocked_find,
+        ):
+            check_imap_bounces()
+        return account, [call.args[0] for call in mocked_find.call_args_list]
+
+    def test_check_imap_bounces_polls_account_with_only_sent_message_ids(self):
+        # The unsent lead must not hide the account: both conditions apply to the same lead.
+        account, polled = self._polled_accounts('CUSTOM', [{'sent_message_ids': ['mid-1']}, {}])
+        self.assertEqual(polled, [account])
+
+    def test_check_imap_bounces_polls_account_once_for_many_sent_leads(self):
+        account, polled = self._polled_accounts(
+            'CUSTOM', [{'sent_message_ids': ['mid-1']}, {'last_sent_message_id': 'mid-2'}],
+        )
+        self.assertEqual(polled, [account])
+
+    def test_check_imap_bounces_skips_account_without_an_open_sent_lead(self):
+        _, polled = self._polled_accounts('CUSTOM', [{'sent_message_ids': ['mid-1'], 'status': 'BOUNCED'}, {}])
+        self.assertEqual(polled, [])
+
+    def test_check_imap_bounces_polls_smtp_accounts(self):
+        account, polled = self._polled_accounts('SMTP', [{'last_sent_message_id': 'mid-1'}])
+        self.assertEqual(polled, [account])
+
+    def test_check_imap_bounces_skips_smtp_account_without_imap(self):
+        _, polled = self._polled_accounts(
+            'SMTP', [{'last_sent_message_id': 'mid-1'}], imap_host=None, imap_port=None,
+        )
+        self.assertEqual(polled, [])
+
     @override_settings(ENABLE_AUTO_BOUNCE_DETECTION=True)
     def test_check_imap_bounces_keeps_message_unread_when_processing_fails(self):
         account = ConnectedEmailAccount.objects.create(
@@ -3628,6 +3683,7 @@ class CampaignWorkflowTests(APITestCase):
         dispatch.assert_called_once()
         self.assertEqual(dispatch.call_args.args[1], 'lead.replied')
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class GoogleOAuthStateTests(APITestCase):
     def setUp(self):
         self.organization = Organization.objects.create(name='OAuth Org')
@@ -3746,6 +3802,13 @@ class MultiTenantQueueAndRateLimitTests(APITestCase):
             route_task('campaigns.tasks.process_active_leads', [], {}, {}),
             {'queue': 'bulk', 'routing_key': 'bulk'},
         )
+
+    def test_org_rate_limit_defers_when_redis_is_unavailable(self):
+        from redis.exceptions import TimeoutError
+        from campaigns.tasks import _check_org_email_rate_limit
+
+        with patch('campaigns.tasks.increment_window_counter', side_effect=TimeoutError):
+            self.assertFalse(_check_org_email_rate_limit(101))
 
     def test_org_rate_limit_isolates_tenants(self):
         from django.test import override_settings
@@ -4801,6 +4864,7 @@ class SequenceIdentityTests(APITestCase):
             self.assertEqual(self.campaign.steps.count(), 2)
 
 
+@override_settings(AUTH_RATE_LIMIT_PER_MINUTE=0)
 class OAuthAndConnectedAccountEmailVerificationTests(APITestCase):
     def setUp(self):
         self.org = Organization.objects.create(name='Verified Org')
@@ -5419,3 +5483,372 @@ class MailboxTlsContextTests(SimpleTestCase):
 
         client.login.assert_not_called()
         client.shutdown.assert_called_once_with()
+
+
+class SendEmailStepClaimLockRaceTests(APITestCase):
+    """Regression tests for LO-231 (#962): explicit sending claim lease vs overlapping scheduler ticks."""
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Claim Lock Org')
+        self.user = User.objects.create_user(
+            email='claim-owner@acme.test',
+            password='password123',
+            organization=self.organization,
+            role='ADMIN',
+        )
+        self.account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender@claim.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+
+    def _create_enrolled_email_lead(self, email, *, delay_minutes=0, due_offset_seconds=-5):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=f'Claim Campaign {email}',
+            status='ACTIVE',
+            connected_account=self.account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=delay_minutes,
+            template_subject='Hello {{first_name}}',
+            template_body='Body for {{first_name}}',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email=email,
+            first_name='Alex',
+        )
+        due_at = timezone.now() + timedelta(seconds=due_offset_seconds)
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=due_at,
+        )
+        return campaign, step, clead
+
+    def test_overlapping_scheduler_tick_during_inflight_send_does_not_double_send(self):
+        campaign, step, clead = self._create_enrolled_email_lead('overlap@claim.test', delay_minutes=0)
+        original_due = clead.next_execution_time
+        overlap_results = []
+        observed_inflight = {}
+
+        def slow_personalize(subject, body, lead):
+            fresh = CampaignLead.objects.all_tenants().get(pk=clead.pk)
+            observed_inflight['sending_claimed_at'] = fresh.sending_claimed_at
+            observed_inflight['sending_claim_token'] = fresh.sending_claim_token
+            observed_inflight['next_execution_time'] = fresh.next_execution_time
+
+            # Simulate an overlapping scheduler tick AND an overlapping direct send_email_step call
+            # while this task is blocked in AI personalization / network I/O.
+            overlap_results.append(process_active_leads_once(campaign_id=campaign.id))
+            send_email_step(str(clead.id), str(step.id))
+            return subject, body
+
+        with patch('campaigns.tasks.personalize_email', side_effect=slow_personalize), \
+             patch('campaigns.tasks.send_gmail', return_value='msg-once') as mock_send:
+            processed = process_active_leads_once(campaign_id=campaign.id)
+
+        self.assertEqual(processed, 1)
+        self.assertEqual(overlap_results, [0])
+        self.assertIsNotNone(observed_inflight['sending_claimed_at'])
+        self.assertIsNotNone(observed_inflight['sending_claim_token'])
+        self.assertEqual(observed_inflight['next_execution_time'], original_due)
+        mock_send.assert_called_once()
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'FINISHED')
+        self.assertEqual(clead.last_sent_message_id, 'msg-once')
+        self.assertIsNone(clead.sending_claimed_at)
+        self.assertIsNone(clead.sending_claim_token)
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_non_eager_celery_repeated_scheduler_ticks_do_not_enqueue_duplicates(self):
+        campaign, step, clead = self._create_enrolled_email_lead('noneager@claim.test', delay_minutes=0)
+        now = timezone.now()
+
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            first_processed = process_active_leads_once(now=now, campaign_id=campaign.id)
+            second_processed = process_active_leads_once(
+                now=now + timedelta(seconds=60),
+                campaign_id=campaign.id,
+            )
+
+        self.assertEqual(first_processed, 1)
+        self.assertEqual(second_processed, 0)
+        mocked_delay.assert_called_once()
+        claim_token = mocked_delay.call_args.kwargs['claim_token']
+        self.assertTrue(claim_token)
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.sending_claim_token, claim_token)
+        self.assertIsNotNone(clead.sending_claimed_at)
+
+        # Executing the queued worker task with its matching claim_token succeeds once and clears the lease.
+        with patch('campaigns.tasks.send_gmail', return_value='msg-queued') as mock_send:
+            send_email_step(str(clead.id), str(step.id), claim_token=claim_token)
+        mock_send.assert_called_once()
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'FINISHED')
+        self.assertIsNone(clead.sending_claimed_at)
+        self.assertIsNone(clead.sending_claim_token)
+
+    def test_stale_lease_recovers_after_expiry_and_rejects_zombie_claim_token(self):
+        from campaigns.tasks import SEND_CLAIM_LEASE_SECONDS
+
+        campaign, step, clead = self._create_enrolled_email_lead('stale@claim.test', delay_minutes=0)
+        expired_at = timezone.now() - timedelta(seconds=SEND_CLAIM_LEASE_SECONDS + 30)
+        CampaignLead.objects.all_tenants().filter(pk=clead.pk).update(
+            sending_claimed_at=expired_at,
+            sending_claim_token='zombie-token',
+        )
+
+        # A late task carrying an outdated/non-matching token must be rejected.
+        with patch('campaigns.tasks.send_gmail', return_value='msg-wrong') as mock_wrong:
+            send_email_step(str(clead.id), str(step.id), claim_token='other-stale-token')
+        mock_wrong.assert_not_called()
+
+        # Scheduler recovers the expired lease and completes the send once.
+        with patch('campaigns.tasks.send_gmail', return_value='msg-recovered') as mock_send:
+            processed = process_active_leads_once(campaign_id=campaign.id)
+        self.assertEqual(processed, 1)
+        mock_send.assert_called_once()
+
+        # A zombie worker waking up after recovery with the old token cannot double-send.
+        with patch('campaigns.tasks.send_gmail', return_value='msg-zombie') as mock_zombie:
+            send_email_step(str(clead.id), str(step.id), claim_token='zombie-token')
+        mock_zombie.assert_not_called()
+
+    def test_send_email_step_guards_step_mismatch_for_email_and_non_email_steps(self):
+        campaign, step1, clead = self._create_enrolled_email_lead('mismatch@claim.test')
+        non_email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='WAIT',
+            delay_minutes=5,
+        )
+        step3 = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Step 3',
+            template_body='Body 3',
+        )
+        # Advance lead to step3; stale tasks targeting step1 (EMAIL) or step2 (WAIT) must no-op.
+        clead.current_step = step3
+        clead.next_execution_time = timezone.now() - timedelta(seconds=5)
+        clead.save(update_fields=['current_step', 'next_execution_time'])
+
+        with patch('campaigns.tasks.send_gmail') as mock_send, \
+             patch('campaigns.tasks._execute_non_email_step') as mock_non_email:
+            send_email_step(str(clead.id), str(step1.id))
+            send_email_step(str(clead.id), str(non_email_step.id))
+
+        mock_send.assert_not_called()
+        mock_non_email.assert_not_called()
+        clead.refresh_from_db()
+        self.assertEqual(clead.current_step_id, step3.id)
+
+    def test_failed_send_releases_claim_and_reschedules(self):
+        _, step, clead = self._create_enrolled_email_lead('fail@claim.test')
+
+        with patch('campaigns.tasks.send_gmail', side_effect=RuntimeError('SMTP timeout')):
+            send_email_step(str(clead.id), str(step.id))
+
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertIsNone(clead.sending_claimed_at)
+        self.assertIsNone(clead.sending_claim_token)
+        self.assertIsNotNone(clead.next_execution_time)
+        self.assertGreater(clead.next_execution_time, timezone.now())
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_dispatch_token_is_single_use_across_duplicate_worker_deliveries(self):
+        campaign, step, clead = self._create_enrolled_email_lead('dup-delivery@claim.test')
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            self.assertEqual(process_active_leads_once(campaign_id=campaign.id), 1)
+        dispatch_token = mocked_delay.call_args.kwargs['claim_token']
+
+        nested_ran = {'done': False}
+
+        def slow_personalize(subject, body, lead):
+            if not nested_ran['done']:
+                nested_ran['done'] = True
+                # Simulate Celery redelivering the exact same queued task concurrently.
+                send_email_step(str(clead.id), str(step.id), claim_token=dispatch_token)
+            return subject, body
+
+        with patch('campaigns.tasks.personalize_email', side_effect=slow_personalize), \
+             patch('campaigns.tasks.send_gmail', return_value='msg-single-use') as mock_send:
+            send_email_step(str(clead.id), str(step.id), claim_token=dispatch_token)
+
+        mock_send.assert_called_once()
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_delayed_queued_task_remains_executable_after_lease_recovery(self):
+        from campaigns.tasks import SEND_CLAIM_LEASE_SECONDS
+
+        campaign, step, clead = self._create_enrolled_email_lead('delayed-queue@claim.test')
+        t0 = timezone.now()
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            self.assertEqual(process_active_leads_once(now=t0, campaign_id=campaign.id), 1)
+            original_token = mocked_delay.call_args.kwargs['claim_token']
+
+            # Queue lags past the lease TTL; scheduler re-dispatches with stable per-step token.
+            t1 = t0 + timedelta(seconds=SEND_CLAIM_LEASE_SECONDS + 15)
+            self.assertEqual(process_active_leads_once(now=t1, campaign_id=campaign.id), 1)
+            recovery_token = mocked_delay.call_args.kwargs['claim_token']
+
+        self.assertEqual(original_token, recovery_token)
+
+        # Original delayed task reaches a worker first -> executes and sends once.
+        with patch('campaigns.tasks.send_gmail', return_value='msg-delayed-ok') as mock_send:
+            send_email_step(str(clead.id), str(step.id), claim_token=original_token)
+            # Recovery duplicate arrives later -> rejected cleanly.
+            send_email_step(str(clead.id), str(step.id), claim_token=recovery_token)
+        mock_send.assert_called_once()
+
+    def test_expired_worker_aborts_before_provider_after_lease_takeover(self):
+        _, step, clead = self._create_enrolled_email_lead('takeover@claim.test')
+
+        def slow_personalize_with_takeover(subject, body, lead):
+            # Another worker took over the lease while personalization was slow.
+            CampaignLead.objects.all_tenants().filter(pk=clead.pk).update(
+                sending_claimed_at=timezone.now(),
+                sending_claim_token='run:replacement-worker-token',
+            )
+            return subject, body
+
+        with patch('campaigns.tasks.personalize_email', side_effect=slow_personalize_with_takeover), \
+             patch('campaigns.tasks.send_gmail', return_value='msg-should-not-send') as mock_send:
+            send_email_step(str(clead.id), str(step.id))
+
+        mock_send.assert_not_called()
+        clead.refresh_from_db()
+        # Replacement worker's claim must remain untouched.
+        self.assertEqual(clead.sending_claim_token, 'run:replacement-worker-token')
+        self.assertEqual(clead.status, 'ACTIVE')
+
+    def test_post_send_db_write_failure_retains_claim_to_prevent_immediate_resend(self):
+        campaign, step, clead = self._create_enrolled_email_lead('post-write-fail@claim.test')
+
+        with patch('campaigns.tasks.send_gmail', return_value='msg-accepted') as mock_send, \
+             patch('campaigns.tasks._advance_to_next_step', side_effect=RuntimeError('db write failed')):
+            send_email_step(str(clead.id), str(step.id))
+            mock_send.assert_called_once()
+
+            clead.refresh_from_db()
+            self.assertIsNotNone(clead.sending_claimed_at)
+            self.assertIsNotNone(clead.sending_claim_token)
+
+            # Immediate next scheduler tick must NOT resend the already-accepted step.
+            processed = process_active_leads_once(campaign_id=campaign.id)
+            self.assertEqual(processed, 0)
+            mock_send.assert_called_once()
+
+
+class FakeImapInbox:
+    """An IMAP inbox of unread messages that answers SEARCH by header, as RFC 3501 describes."""
+
+    def __init__(self, messages, search_status='OK'):
+        self.messages = messages
+        self.search_status = search_status
+        self.fetched = []
+        self.empty_uids = set()
+        self.close = MagicMock()
+        self.logout = MagicMock()
+
+    def select(self, mailbox):
+        return 'OK', [str(len(self.messages)).encode()]
+
+    def uid(self, command, *args):
+        if command == 'search':
+            self.criteria = ' '.join(args[1:])
+            keys = re.findall(r'(FROM|SUBJECT) "([^"]*)"', self.criteria)
+            hits = [
+                uid for uid, raw in self.messages.items()
+                if not keys or any(
+                    text.lower() in str(message_from_bytes(raw).get(header, '')).lower() for header, text in keys
+                )
+            ]
+            return self.search_status, [' '.join(hits).encode()]
+        uid, parts = args
+        self.fetched.append((uid, parts))
+        if uid in self.empty_uids:
+            return 'OK', [None]
+        return 'OK', [(f'{uid} (UID {uid} BODY[] {{0}}'.encode(), self.messages[uid]), b')']
+
+
+class FindImapBounceCandidatesTests(SimpleTestCase):
+    account = MagicMock(email_address='sender@acme.test')
+    ordinary = b'From: friend@acme.test\r\nSubject: Lunch\r\n\r\nHello\r\n'
+
+    @staticmethod
+    def bounce(recipient, sender='MAILER-DAEMON@mx.test', subject='Undelivered Mail Returned to Sender'):
+        return (
+            f'From: {sender}\r\nSubject: {subject}\r\nX-Failed-Recipients: {recipient}\r\n\r\nFailed\r\n'
+        ).encode()
+
+    def find(self, inbox, **kwargs):
+        with patch('campaigns.mailbox_service._connect_imap', return_value=inbox):
+            return find_imap_bounce_candidates(self.account, **kwargs)
+
+    def test_finds_old_bounce_behind_ordinary_unread_mail_without_downloading_it(self):
+        messages = {'1': self.bounce('gone@acme.test')}
+        messages.update({str(uid): self.ordinary for uid in range(2, 42)})
+        inbox = FakeImapInbox(messages)
+
+        found = self.find(inbox)
+
+        self.assertEqual([item['message_id'] for item in found], ['1'])
+        self.assertEqual(found[0]['failed_recipients'], ['gone@acme.test'])
+        # Only the bounce is downloaded, and PEEK keeps it unread.
+        self.assertEqual(inbox.fetched, [('1', '(BODY.PEEK[])')])
+        inbox.logout.assert_called_once()
+
+    def test_matches_every_bounce_keyword(self):
+        by_subject = [{'sender': 'mx@mx.test', 'subject': keyword.title()} for keyword in BOUNCE_SUBJECT_KEYWORDS]
+        by_sender = [{'sender': f'{keyword}@mx.test', 'subject': 'Hi'} for keyword in BOUNCE_FROM_KEYWORDS]
+        for fields in by_subject + by_sender:
+            with self.subTest(**fields):
+                found = self.find(FakeImapInbox({'7': self.bounce('gone@acme.test', **fields)}))
+                self.assertEqual([item['message_id'] for item in found], ['7'])
+
+    def test_search_joins_all_keywords_with_prefix_or(self):
+        inbox = FakeImapInbox({})
+        self.find(inbox)
+        # IMAP reads adjacent keys as AND, so n keywords need exactly n - 1 leading ORs.
+        joins = len(BOUNCE_SUBJECT_KEYWORDS) + len(BOUNCE_FROM_KEYWORDS) - 1
+        self.assertTrue(inbox.criteria.startswith('UNSEEN ' + 'OR ' * joins + 'SUBJECT "'), inbox.criteria)
+
+    def test_max_results_limits_bounces_to_the_newest(self):
+        inbox = FakeImapInbox({str(uid): self.bounce(f'gone-{uid}@acme.test') for uid in range(1, 6)})
+        found = self.find(inbox, max_results=2)
+        self.assertEqual([item['message_id'] for item in found], ['4', '5'])
+
+    def test_unusable_newer_matches_do_not_hide_an_older_bounce(self):
+        # An empty body is skipped on every poll, so it must not use up max_results.
+        inbox = FakeImapInbox({str(uid): self.bounce(f'gone-{uid}@acme.test') for uid in range(1, 5)})
+        inbox.empty_uids = {'3', '4'}
+        found = self.find(inbox, max_results=2)
+        self.assertEqual([item['message_id'] for item in found], ['1', '2'])
+
+    def test_rejected_search_is_logged(self):
+        inbox = FakeImapInbox({'1': self.bounce('gone@acme.test')}, search_status='NO')
+        with self.assertLogs('campaigns.mailbox_service', 'WARNING'):
+            self.assertEqual(self.find(inbox), [])
+        self.assertEqual(inbox.fetched, [])
